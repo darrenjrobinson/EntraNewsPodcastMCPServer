@@ -129,12 +129,13 @@ Guests are extracted heuristically from video titles/descriptions. Episodes the 
 
 ### PO token provider (yt-dlp caption downloads)
 
-YouTube's caption/`timedtext` endpoint returning 429 has (at least) two distinct, unrelated causes — the ingest log's `CAPTION_RATE_LIMITED` error can't tell you which from the message text alone:
+YouTube's caption/`timedtext` endpoint returning 429 has (at least) three distinct causes — the ingest log's `CAPTION_RATE_LIMITED` error can't tell you which from the message text alone:
 
 1. No PO (Proof-of-Origin) token supplied for the `web`/`web_safari` clients yt-dlp uses by default — see the [yt-dlp PO Token Guide](https://github.com/yt-dlp/yt-dlp/wiki/PO-Token-Guide).
-2. The video has multiple audio/dub tracks and resolved to the translated caption bucket rather than a native `<lang>-orig` transcript — see `pickCaptionLanguage` in `scripts/lib/ytdlp.ts`. Confirmed 2026-09-09: this still 429s even with a working PO token provider.
+2. The video has multiple audio/dub tracks and resolved to the translated caption bucket rather than a native `<lang>-orig` transcript — see `captionCandidates` in `scripts/lib/ytdlp.ts`. Confirmed 2026-09-09: this still 429s even with a working PO token provider.
+3. The video has multiple audio/dub tracks **and** an uploaded (manual) `en` caption track, and CI is refused that uploaded track. Seen 2026-12-02 on `dlVurlF98gg`, the first episode with both; the same track downloaded fine from a home IP, and why CI is refused is not established. The ingest handles this itself: a 429 on one track falls back to the next candidate (the auto `en-orig` transcript), and the run log names the track used, e.g. `auto captions [en-orig]; manual "en" 429'd, fell back`. `CAPTION_RATE_LIMITED` is only raised once every candidate track has 429'd.
 
-**Regardless of source IP** — confirmed 2026-09-09 by reproducing the identical failure from four different exit IPs (two IPRoyal residential identities in two countries, plus a clean home residential IP with no proxy at all). A proxy does not fix either cause.
+**Regardless of source IP** for causes 1 and 2 — confirmed 2026-09-09 by reproducing the identical failure from four different exit IPs (two IPRoyal residential identities in two countries, plus a clean home residential IP with no proxy at all). A proxy does not fix either of those.
 
 CI sets up the PO token provider automatically (`.github/workflows/weekly-update.yml`, "Set up PO token provider" step, version-pinned — see that step's comment). For local ingest runs, set it up once:
 

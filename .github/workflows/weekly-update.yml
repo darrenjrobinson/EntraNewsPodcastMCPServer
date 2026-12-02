@@ -178,10 +178,13 @@ jobs:
       # -----------------------------------------------------------------------
       # The last-good DB release stays --latest so consumers are unaffected by
       # a failure here either way.
-      # - CAPTION_RATE_LIMITED: either the PO token provider step above didn't
-      #   take, or this video has multiple audio/dub tracks and resolved to
-      #   the translated caption bucket (see pickCaptionLanguage in
-      #   scripts/lib/ytdlp.ts) — the error message can't tell you which.
+      # - CAPTION_RATE_LIMITED: every English caption track tried for a video
+      #   429'd. Either the PO token provider step above didn't take, or this
+      #   video has multiple audio/dub tracks and resolved to the translated
+      #   caption bucket (see captionCandidates in scripts/lib/ytdlp.ts) — the
+      #   error message can't tell you which. A 429 on just the uploaded "en"
+      #   track is NOT fatal: the ingest falls back to auto "en-orig" and
+      #   logs "... 429'd, fell back" (first seen 2026-12-02, dlVurlF98gg).
       #   YTDLP_PROXY will NOT fix either cause — see that step's comment.
       # - BOT_BLOCKED: YouTube is refusing this runner's IP on general
       #   page/API requests (not captions specifically). Set the YTDLP_PROXY

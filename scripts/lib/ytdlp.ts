@@ -23,16 +23,23 @@ const BOT_BLOCK_RE = /sign in to confirm|not a bot|HTTP Error 429|HTTP Error 403
 // is the cause, and the two have completely different remedies.
 const IMPERSONATION_RE = /no impersonate target is available/i;
 
-// YouTube's caption/timedtext endpoint returning 429 has (at least) two
-// distinct, unrelated causes we've confirmed directly, and — deliberately —
-// this does NOT assert which one fired for a given failure:
+// YouTube's caption/timedtext endpoint returning 429 has (at least) three
+// distinct causes we've seen directly, and — deliberately — this does NOT
+// assert which one fired for a given failure:
 //   1. No PO (Proof-of-Origin) token supplied for the web/web_safari clients
 //      yt-dlp uses by default — see yt-dlp#13831 and the PO Token Guide.
 //   2. Requesting a translated-caption bucket on a multi-audio-track video
-//      (see pickCaptionLanguage below) — confirmed 2026-09-09 to still 429
+//      (see captionCandidates below) — confirmed 2026-09-09 to still 429
 //      even WITH a working PO token provider (reproduced on C7nc-itxl28
 //      immediately after the provider was verified working on a different
 //      video). A missing token is not a valid inference from this text alone.
+//   3. An UPLOADED (manual) "en" track on a multi-audio-track video — seen
+//      2026-12-02 on dlVurlF98gg (21 dub tracks, first such episode to also
+//      have uploaded captions): CI got a 429 for it with a working PO token
+//      provider, while the same track downloaded fine from a home IP on an
+//      older yt-dlp. Why CI is refused is NOT established. fetchVideo
+//      therefore treats a 429 as per-track and falls back to the next
+//      candidate (the native auto "en-orig") rather than aborting.
 // yt-dlp's stderr here is non-verbose (we don't pass -v), so we can't
 // distinguish the two from the message text — CaptionRateLimitedError below
 // names both possible remedies rather than confidently diagnosing one.
@@ -88,20 +95,33 @@ export class ImpersonationUnavailableError extends IngestBlockedError {
 }
 
 export class CaptionRateLimitedError extends IngestBlockedError {
-  constructor(detail: string) {
+  /** yt-dlp's own error text, kept so a caller can re-throw with more context. */
+  readonly detail: string;
+
+  /**
+   * @param tried Caption tracks that were each attempted and each 429'd, as
+   *   'manual "en"' / 'auto "en-orig"'. Empty when thrown for a single yt-dlp
+   *   call; fetchVideo fills it in once every candidate has failed.
+   */
+  constructor(detail: string, tried: string[] = []) {
     super(
       `CAPTION_RATE_LIMITED: YouTube's caption endpoint is rejecting subtitle ` +
-        `downloads with 429. Two known, unrelated causes — the message text ` +
-        `alone can't tell you which: (1) no PO (Proof-of-Origin) token is ` +
-        `being supplied — see README "PO token provider (yt-dlp caption ` +
-        `downloads)"; (2) this video has multiple audio/dub tracks and the ` +
-        `resolved caption key is the translated bucket rather than a native ` +
-        `"-orig" transcript — check pickCaptionLanguage's result for this ` +
-        `video. This is NOT an IP/proxy problem either way — YTDLP_PROXY ` +
-        `will not help (confirmed by reproducing this identically from four ` +
-        `different exit IPs). Detail: ${detail}`
+        `downloads with 429` +
+        (tried.length > 0 ? ` for every English track tried (${tried.join(', ')})` : '') +
+        `. Known causes — the message text alone can't tell you which: ` +
+        `(1) no PO (Proof-of-Origin) token is being supplied — see README ` +
+        `"PO token provider (yt-dlp caption downloads)"; (2) this video has ` +
+        `multiple audio/dub tracks and the requested key is the translated ` +
+        `bucket rather than a native "-orig" transcript; (3) this video has ` +
+        `multiple audio/dub tracks plus an uploaded "en" track that CI is ` +
+        `refused — the ingest falls back to the auto "-orig" track for that, ` +
+        `so seeing this error means the fallback 429'd too. Check ` +
+        `captionCandidates' result for this video. This is NOT an IP/proxy ` +
+        `problem — YTDLP_PROXY will not help (causes 1 and 2 reproduced ` +
+        `identically from four different exit IPs). Detail: ${detail}`
     );
     this.name = 'CaptionRateLimitedError';
+    this.detail = detail;
   }
 }
 
@@ -133,7 +153,15 @@ export interface VideoFetchResult {
   info: VideoInfo;
   captionPath: string | null;
   captionFormat: 'json3' | 'vtt' | null;
+  /** Which bucket the downloaded track came from — not merely what was listed. */
   transcriptSource: 'manual' | 'auto' | null;
+  /** yt-dlp caption key actually downloaded, e.g. "en" or "en-orig". */
+  captionLang: string | null;
+  /**
+   * Tracks that were tried first and 429'd before one worked, as
+   * 'manual "en"' / 'auto "en-orig"'. Empty on the normal path.
+   */
+  captionSkipped: string[];
 }
 
 async function runYtDlp(args: string[]): Promise<{ stdout: string; stderr: string }> {
@@ -208,27 +236,45 @@ export async function listPlaylist(playlistUrl: string): Promise<PlaylistEntry[]
  * possibility on some future video, not just a hypothetical. Both patterns
  * below are fully anchored so a code that merely starts with "en" (e.g. the
  * ISO 639-2 Middle English code "enm") can never match.
+ *
+ * Returns an ORDERED list rather than one key, because the best-looking
+ * track is not always downloadable: on dlVurlF98gg (2026-12-02, 21 dub
+ * tracks AND an uploaded "en" track) CI was 429'd on the uploaded track
+ * while auto "en-orig" was available. Uploaded captions still go first —
+ * they're the cleaner transcript when they can be fetched — with the auto
+ * track as the fallback. At most one key per bucket, so the translated bare
+ * "en" bucket is still never requested when a native "-orig" key exists.
  */
-function pickCaptionLanguage(info: VideoInfo): string | null {
+interface CaptionCandidate {
+  lang: string;
+  source: 'manual' | 'auto';
+}
+
+function captionCandidates(info: VideoInfo): CaptionCandidate[] {
   const findEnglish = (keys: string[]): string | null =>
     keys.find((k) => /^en(-[a-z]+)?-orig$/i.test(k)) ??
     keys.find((k) => /^en(-[a-z]+)?$/i.test(k)) ??
     null;
 
-  // Manual (uploaded) captions take priority over auto-generated regardless.
-  return (
-    findEnglish(Object.keys(info.subtitles ?? {})) ??
-    findEnglish(Object.keys(info.automatic_captions ?? {}))
-  );
+  const manual = findEnglish(Object.keys(info.subtitles ?? {}));
+  const auto = findEnglish(Object.keys(info.automatic_captions ?? {}));
+
+  const candidates: CaptionCandidate[] = [];
+  if (manual) candidates.push({ lang: manual, source: 'manual' });
+  if (auto) candidates.push({ lang: auto, source: 'auto' });
+  return candidates;
 }
 
 /**
- * Fetch metadata + captions for one video. Two yt-dlp calls: metadata first
- * (to see which caption language keys actually exist — see
- * pickCaptionLanguage above), then captions for exactly the one resolved
- * key. Prefers uploaded (manual) captions over auto-generated; prefers json3
- * (each word appears exactly once with its own offset — no VTT rolling-window
- * duplication) over vtt.
+ * Fetch metadata + captions for one video. Metadata first (to see which
+ * caption language keys actually exist — see captionCandidates above), then
+ * one yt-dlp call per candidate track until one downloads. Prefers uploaded
+ * (manual) captions over auto-generated; prefers json3 (each word appears
+ * exactly once with its own offset — no VTT rolling-window duplication) over
+ * vtt.
+ *
+ * A 429 on one track moves on to the next candidate; it only becomes a
+ * run-aborting CaptionRateLimitedError once every candidate has 429'd.
  */
 export async function fetchVideo(videoId: string, tmpDir: string): Promise<VideoFetchResult> {
   fs.mkdirSync(tmpDir, { recursive: true });
@@ -250,46 +296,62 @@ export async function fetchVideo(videoId: string, tmpDir: string): Promise<Video
   }
   const info = JSON.parse(fs.readFileSync(infoPath, 'utf-8')) as VideoInfo;
 
-  const subLang = pickCaptionLanguage(info);
-  if (subLang) {
-    await runYtDlp([
-      '--skip-download',
-      '--write-subs',
-      '--write-auto-subs',
-      '--sub-langs', subLang,
-      '--sub-format', 'json3/vtt',
-      '--sleep-requests', '1.5',
-      '--sleep-subtitles', '2',
-      '--retries', '5',
-      '--retry-sleep', '10',
-      '-o', '%(id)s',
-      '-P', tmpDir,
-      `https://www.youtube.com/watch?v=${videoId}`,
-    ]);
+  let captionPath: string | null = null;
+  let captionFormat: 'json3' | 'vtt' | null = null;
+  let transcriptSource: 'manual' | 'auto' | null = null;
+  let captionLang: string | null = null;
+  const captionSkipped: string[] = [];
+  let rateLimitDetail: string | null = null;
+
+  for (const candidate of captionCandidates(info)) {
+    try {
+      await runYtDlp([
+        '--skip-download',
+        // Exactly one of the two, never both: with both, yt-dlp silently
+        // prefers the uploaded track whenever the two buckets share a key
+        // (plain "en" on a single-track video), which would make the auto
+        // fallback re-request the very track that just 429'd.
+        candidate.source === 'manual' ? '--write-subs' : '--write-auto-subs',
+        '--sub-langs', candidate.lang,
+        '--sub-format', 'json3/vtt',
+        '--sleep-requests', '1.5',
+        '--sleep-subtitles', '2',
+        '--retries', '5',
+        '--retry-sleep', '10',
+        '-o', '%(id)s',
+        '-P', tmpDir,
+        `https://www.youtube.com/watch?v=${videoId}`,
+      ]);
+    } catch (err) {
+      // Only a caption 429 is per-track. Bot-blocking and a missing
+      // impersonation backend hit every request alike, so those still abort.
+      if (!(err instanceof CaptionRateLimitedError)) throw err;
+      captionSkipped.push(`${candidate.source} "${candidate.lang}"`);
+      rateLimitDetail = err.detail;
+      continue;
+    }
+
+    // yt-dlp names the file <id>.<lang>.<ext>; look for exactly this
+    // candidate's file so nothing left by another attempt can be picked up.
+    const ext = (['json3', 'vtt'] as const).find((e) =>
+      fs.existsSync(path.join(tmpDir, `${videoId}.${candidate.lang}.${e}`))
+    );
+    if (ext) {
+      captionPath = path.join(tmpDir, `${videoId}.${candidate.lang}.${ext}`);
+      captionFormat = ext;
+      transcriptSource = candidate.source;
+      captionLang = candidate.lang;
+      break;
+    }
   }
 
-  // Locate the best caption file: json3 over vtt, non "-orig" language first
-  const captionFiles = fs
-    .readdirSync(tmpDir)
-    .filter((f) => f.startsWith(`${videoId}.`) && (f.endsWith('.json3') || f.endsWith('.vtt')));
+  // Every track that was tried 429'd (and none of the rest produced a file):
+  // that is a blocked ingest, not a video without captions.
+  if (!captionPath && rateLimitDetail !== null) {
+    throw new CaptionRateLimitedError(rateLimitDetail, captionSkipped);
+  }
 
-  const rank = (f: string): number => {
-    let score = 0;
-    if (f.endsWith('.json3')) score += 2;
-    if (!f.includes('-orig')) score += 1;
-    return score;
-  };
-  captionFiles.sort((a, b) => rank(b) - rank(a));
-
-  const best = captionFiles[0] ?? null;
-  const captionPath = best ? path.join(tmpDir, best) : null;
-  const captionFormat = best ? (best.endsWith('.json3') ? 'json3' : 'vtt') : null;
-
-  // info.json distinguishes uploaded captions (subtitles) from auto captions
-  const hasManual = Object.keys(info.subtitles ?? {}).some((k) => k.startsWith('en'));
-  const transcriptSource = best ? (hasManual ? 'manual' : 'auto') : null;
-
-  return { info, captionPath, captionFormat, transcriptSource };
+  return { info, captionPath, captionFormat, transcriptSource, captionLang, captionSkipped };
 }
 
 /** Remove one video's temp files after ingestion. */

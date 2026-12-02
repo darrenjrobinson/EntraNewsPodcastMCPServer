@@ -621,7 +621,14 @@ async function main(): Promise<void> {
       const chunks = chunkTranscript(words, fetched.info.chapters);
       const transcript = buildFullTranscript(words);
       const episodeNumber = inferEpisodeNumber(fetched.info.title);
-      log(`  → ${words.length} words, ${chunks.length} chunks (${fetched.transcriptSource} captions, ${fetched.info.chapters?.length ?? 0} chapters)`);
+      // Name the track that was actually downloaded, and any that 429'd first,
+      // so a caption fallback is visible in the run log without a debug run.
+      const captionNote =
+        `${fetched.transcriptSource} captions [${fetched.captionLang}]` +
+        (fetched.captionSkipped.length > 0
+          ? `; ${fetched.captionSkipped.join(', ')} 429'd, fell back`
+          : '');
+      log(`  → ${words.length} words, ${chunks.length} chunks (${captionNote}, ${fetched.info.chapters?.length ?? 0} chapters)`);
 
       // Embed (optional — skipped without an API key)
       const embeddings: Float32Array[] = [];

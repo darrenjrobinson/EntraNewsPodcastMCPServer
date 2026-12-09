@@ -70,12 +70,24 @@ function failureDetail(detail: string, limit = 1500): string {
 export class IngestBlockedError extends Error {}
 
 export class BotBlockedError extends IngestBlockedError {
-  constructor(detail: string) {
+  /**
+   * @param attempts When > 0, the request went through YTDLP_PROXY and was
+   *   bot-checked on every one of this many attempts, so "set a proxy" is
+   *   not the advice to give.
+   */
+  constructor(detail: string, attempts = 0) {
     super(
-      `BOT_BLOCKED: YouTube is blocking transcript downloads from this IP. ` +
-        `Set YTDLP_PROXY to route requests through a proxy, or re-run the ` +
-        `ingest from a residential IP and upload the DB manually ` +
-        `(see README "Manual database refresh"). Detail: ${detail}`
+      attempts > 0
+        ? `BOT_BLOCKED: YouTube bot-checked the YTDLP_PROXY exit IP on all ` +
+            `${attempts} attempts. The proxy's IP pool may be flagged right ` +
+            `now: re-run later, widen the proxy's geo-targeting (e.g. drop a ` +
+            `_city-… modifier), or re-run the ingest from a residential IP ` +
+            `and upload the DB manually (see README "Manual database ` +
+            `refresh"). Detail: ${detail}`
+        : `BOT_BLOCKED: YouTube is blocking transcript downloads from this IP. ` +
+            `Set YTDLP_PROXY to route requests through a proxy, or re-run the ` +
+            `ingest from a residential IP and upload the DB manually ` +
+            `(see README "Manual database refresh"). Detail: ${detail}`
     );
     this.name = 'BotBlockedError';
   }
@@ -164,26 +176,50 @@ export interface VideoFetchResult {
   captionSkipped: string[];
 }
 
+// A rotating residential proxy hands out a different exit IP per connection,
+// and occasionally that IP is one YouTube has already flagged — seen
+// 2026-12-09 (run 48391748256): the playlist listing went through the proxy
+// fine, then the very next request was bot-checked, on a video that loaded
+// normally from a home IP. A fresh attempt gets a fresh IP, so bot-checks
+// through a proxy are retried after these delays before aborting. Without a
+// proxy the runner's IP won't change, so there's nothing to retry.
+const PROXY_BOT_RETRY_DELAYS_MS = [20_000, 45_000];
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
 async function runYtDlp(args: string[]): Promise<{ stdout: string; stderr: string }> {
   // Escape hatch for datacenter-IP blocking: route all yt-dlp traffic through
   // a proxy (e.g. residential) without touching any call site.
   const proxy = process.env.YTDLP_PROXY;
   const fullArgs = proxy ? ['--proxy', proxy, ...args] : args;
-  try {
-    return await execFileAsync('yt-dlp', fullArgs, { maxBuffer: MAX_BUFFER });
-  } catch (err) {
-    const e = err as { stderr?: string; stdout?: string; message?: string };
-    const detail = `${e.stderr ?? ''}\n${e.message ?? ''}`;
-    if (IMPERSONATION_RE.test(detail)) {
-      throw new ImpersonationUnavailableError(failureDetail(detail));
+  const maxAttempts = proxy ? PROXY_BOT_RETRY_DELAYS_MS.length + 1 : 1;
+
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await execFileAsync('yt-dlp', fullArgs, { maxBuffer: MAX_BUFFER });
+    } catch (err) {
+      const e = err as { stderr?: string; stdout?: string; message?: string };
+      const detail = `${e.stderr ?? ''}\n${e.message ?? ''}`;
+      if (IMPERSONATION_RE.test(detail)) {
+        throw new ImpersonationUnavailableError(failureDetail(detail));
+      }
+      if (SUBTITLE_RATE_LIMIT_RE.test(detail)) {
+        throw new CaptionRateLimitedError(failureDetail(detail));
+      }
+      if (BOT_BLOCK_RE.test(detail)) {
+        if (attempt < maxAttempts) {
+          const delay = PROXY_BOT_RETRY_DELAYS_MS[attempt - 1];
+          console.log(
+            `[ingest]   bot-check via proxy, retrying in ${delay / 1000}s ` +
+              `for a new exit IP (attempt ${attempt + 1}/${maxAttempts})…`
+          );
+          await sleep(delay);
+          continue;
+        }
+        throw new BotBlockedError(failureDetail(detail), proxy ? attempt : 0);
+      }
+      throw err;
     }
-    if (SUBTITLE_RATE_LIMIT_RE.test(detail)) {
-      throw new CaptionRateLimitedError(failureDetail(detail));
-    }
-    if (BOT_BLOCK_RE.test(detail)) {
-      throw new BotBlockedError(failureDetail(detail));
-    }
-    throw err;
   }
 }
 

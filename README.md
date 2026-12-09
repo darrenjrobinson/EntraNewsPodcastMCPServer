@@ -173,6 +173,7 @@ Mitigations built in before falling back to a manual refresh:
 
 - CI installs [Deno](https://deno.com/), which yt-dlp requires as a JS runtime to solve YouTube's player challenges — without it, requests are far more likely to be flagged as bot traffic.
 - The `YTDLP_PROXY` repository secret (set since 2026-07-21 to a residential proxy URL in `http://user:pass@host:port` form — note IPRoyal's dashboard shows `host:port:user:pass`, which must be rewritten, and geo-targeting modifiers like `_country-au_city-hurstville` are appended to the **password**, not the username) routes all yt-dlp traffic through that proxy. The same env var works for local ingest runs. This only helps with `BOT_BLOCKED`, not `CAPTION_RATE_LIMITED`.
+- A rotating proxy hands out a new exit IP per connection, and some of those IPs are already flagged by YouTube (seen 2026-12-09: the playlist listing worked through the proxy, then the next request was bot-checked). When `YTDLP_PROXY` is set, the ingest retries a bot-checked request twice (after 20s, then 45s) to get a fresh IP before it gives up with `BOT_BLOCKED: YouTube bot-checked the YTDLP_PROXY exit IP…`. If that keeps happening, a narrow geo-target (a `_city-…` modifier) means a small IP pool: widening it to country level helps.
 
 If CI is still blocked, refresh manually from a residential IP (set up the PO token provider above first):
 

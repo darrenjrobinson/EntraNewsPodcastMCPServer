@@ -2,8 +2,9 @@ name: Weekly Database Update
 
 on:
   schedule:
-    # Wednesdays at 02:00 UTC — 12:00 midday AEST (UTC+10)
-    - cron: '0 2 * * 3'
+    # Thursdays at 06:00 Australian Eastern time (adjusts for daylight saving)
+    - cron: '0 6 * * 4'
+      timezone: 'Australia/Sydney'
   workflow_dispatch:
     inputs:
       mode:
